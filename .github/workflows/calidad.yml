@@ -1,0 +1,259 @@
+# .github/workflows/calidad.yml — genérico, sirve para cualquier proyecto/lenguaje.
+#
+# Al subir un tag:
+#   1. corre el hook del proyecto (scripts/calidad-build.sh) si existe: compilar, tests, cobertura
+#   2. analiza con SonarQube Cloud y espera el quality gate   (si SONAR_PROJECT_KEY está definida)
+#   3. lanza CodeScene y espera que termine                      (si CODESCENE_PROJECT_ID está definida)
+#   4. baja los reportes y los adjunta a un Release del tag
+#
+# Lo específico de cada proyecto NO va acá:
+#   - sonar-project.properties  → fuentes, tests, cobertura, exclusiones (lo lee el scanner solo)
+#   - scripts/calidad-build.sh  → cómo compilar y testear (opcional)
+#
+# Configuración por repo (Settings → Secrets and variables → Actions):
+#   Secrets:   SONAR_TOKEN, CODESCENE_TOKEN
+#   Variables: SONAR_ORG, SONAR_PROJECT_KEY, CODESCENE_PROJECT_ID
+#   Opcionales: CALIDAD_TAGS_IGNORADOS (regex de tags que no se analizan, p. ej. '^v')
+
+name: calidad
+
+on:
+  push:
+    tags: ['*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: calidad
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.ref_name }}
+  OUT: reportes
+  RAMA: ${{ github.event.repository.default_branch }}
+  SONAR_API: https://sonarcloud.io/api
+  SONAR_KEY: ${{ vars.SONAR_PROJECT_KEY }}
+  CS_ID: ${{ vars.CODESCENE_PROJECT_ID }}
+
+jobs:
+  analisis:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash   # bash -eo pipefail: si el hook falla, el `| tee` no esconde el error
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Preparar
+        id: prep
+        run: |
+          mkdir -p "$OUT"
+          IGN='${{ vars.CALIDAD_TAGS_IGNORADOS }}'
+          if [ -n "$IGN" ] && echo "$TAG" | grep -Eq "$IGN"; then
+            echo "Tag $TAG ignorado"; echo "seguir=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "seguir=true" >> "$GITHUB_OUTPUT"
+          # Reintentos (<tag>-2, <tag>-3...) mantienen la versión: el código nuevo sigue siendo el cambio completo.
+          echo "SONAR_VERSION=$(echo "$TAG" | sed -E 's/-[0-9]+$//')" >> "$GITHUB_ENV"
+
+      - name: Build y tests del proyecto
+        id: build
+        if: steps.prep.outputs.seguir == 'true'
+        continue-on-error: true
+        run: |
+          if [ -f scripts/calidad-build.sh ]; then
+            bash scripts/calidad-build.sh 2>&1 | tee "$OUT/$TAG-build.log"
+          else
+            echo "Sin scripts/calidad-build.sh: se analiza el código sin compilar."
+          fi
+
+      - name: SonarQube Cloud
+        id: sonar
+        if: steps.prep.outputs.seguir == 'true' && env.SONAR_KEY != '' && steps.build.outcome == 'success'
+        continue-on-error: true
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORG }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.projectVersion=${{ env.SONAR_VERSION }}
+            -Dsonar.qualitygate.wait=true
+
+      - name: CodeScene
+        id: codescene
+        if: steps.prep.outputs.seguir == 'true' && env.CS_ID != ''
+        continue-on-error: true
+        env:
+          CS_TOKEN: ${{ secrets.CODESCENE_TOKEN }}
+        run: |
+          API="https://api.codescene.io/v2/projects/$CS_ID"
+          cs() { curl -sf -H "Authorization: Bearer $CS_TOKEN" -H 'Accept: application/json' "$@"; }
+
+          # CodeScene analiza la punta de la rama principal, no el tag.
+          PUNTA=$(git rev-parse "origin/$RAMA")
+          if [ "$PUNTA" != "$GITHUB_SHA" ]; then
+            echo "::error::El tag ($GITHUB_SHA) no es la punta de $RAMA ($PUNTA). CodeScene no se corre."
+            exit 1
+          fi
+
+          ANTES=$(cs "$API/analyses/latest" | jq -r '.id // empty' || true)
+          cs -X POST "$API/run-analysis" > /dev/null
+          for i in $(seq 1 60); do
+            sleep 30
+            AHORA=$(cs "$API/analyses/latest" | jq -r '.id // empty' || true)
+            if [ -n "$AHORA" ] && [ "$AHORA" != "$ANTES" ]; then
+              echo "Análisis nuevo de CodeScene: $AHORA"; exit 0
+            fi
+          done
+          echo "::error::CodeScene no terminó en 30 minutos"; exit 1
+
+      - name: Bajar reportes
+        if: always() && steps.prep.outputs.seguir == 'true'
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          CS_TOKEN: ${{ secrets.CODESCENE_TOKEN }}
+        run: |
+          sonar() { curl -sf -H "Authorization: Bearer $SONAR_TOKEN" "$SONAR_API/$1"; }
+          cs()    { curl -sf -H "Authorization: Bearer $CS_TOKEN" -H 'Accept: application/json' "https://api.codescene.io/v2/projects/$CS_ID/$1"; }
+          guardar() { local f="$OUT/$TAG-$1"; shift; "$@" > "$f" || rm -f "$f"; }   # si falla, no hay archivo (no se estima)
+
+          # Recorre todas las páginas de un endpoint de Sonar y junta el arreglo <campo>.
+          # Las páginas van a archivos temporales: pasarlas como argumento a jq supera el límite del sistema.
+          sonar_todo() {   # sonar_todo <endpoint-con-parametros> <campo>
+            local url="$1" campo="$2" p=1 total=1 tmp
+            tmp=$(mktemp -d)
+            while [ $(( (p - 1) * 500 )) -lt "$total" ] && [ "$p" -le 20 ]; do   # Sonar corta en 10.000 resultados
+              sonar "$url&ps=500&p=$p" > "$tmp/$(printf %02d "$p").json" || { rm -rf "$tmp"; return 1; }
+              total=$(jq '.paging.total // .total // 0' "$tmp/$(printf %02d "$p").json")
+              p=$((p + 1))
+            done
+            jq -s --arg c "$campo" '{total: (.[0].paging.total // .[0].total // 0), ($c): (map(.[$c] // []) | add)}' "$tmp"/*.json
+            rm -rf "$tmp"
+          }
+
+          # Todas las métricas que ofrece SonarQube Cloud, pedidas en tandas de 50.
+          sonar_metricas() {
+            local claves medidas='[]' tanda
+            claves=$(sonar_todo "metrics/search?f=" metrics | jq -r '[.metrics[].key] | . as $k | range(0; length; 50) | $k[.:.+50] | join(",")') || return 1
+            while read -r tanda; do
+              medidas=$(sonar "measures/component?component=$SONAR_KEY&metricKeys=$tanda&additionalFields=periods" \
+                | jq -c --argjson m "$medidas" '$m + .component.measures') || return 1
+            done <<< "$claves"
+            jq -n --argjson m "$medidas" --arg k "$SONAR_KEY" '{component: {key: $k, measures: $m}}'
+          }
+
+          # Métricas por archivo: junta las dos tandas por archivo (key) en una sola lista de measures.
+          sonar_archivos() {
+            local tmp; tmp=$(mktemp -d)
+            sonar_todo "measures/component_tree?component=$SONAR_KEY&qualifiers=FIL&metricKeys=$ARCH1" components > "$tmp/a.json" \
+              && sonar_todo "measures/component_tree?component=$SONAR_KEY&qualifiers=FIL&metricKeys=$ARCH2" components > "$tmp/b.json" \
+              || { rm -rf "$tmp"; return 1; }
+            jq -n --slurpfile a "$tmp/a.json" --slurpfile b "$tmp/b.json" '
+              ($b[0].components | map({key: .key, value: .measures}) | from_entries) as $m2
+              | {total: $a[0].total, components: [$a[0].components[] | .measures += ($m2[.key] // [])]}'
+            rm -rf "$tmp"
+          }
+
+          if [ "${{ steps.sonar.outcome }}" = "success" ] || [ "${{ steps.sonar.outcome }}" = "failure" ]; then
+            # component_tree acepta como máximo 15 métricas por pedido: van en dos tandas
+            ARCH1=ncloc,complexity,cognitive_complexity,bugs,vulnerabilities,code_smells,violations,sqale_index,sqale_rating,reliability_rating,security_rating,functions,comment_lines_density
+            ARCH2=coverage,line_coverage,branch_coverage,uncovered_lines,uncovered_conditions,duplicated_lines_density,duplicated_lines,duplicated_blocks
+            guardar sonar-gate.json          sonar "qualitygates/project_status?projectKey=$SONAR_KEY"
+            guardar sonar-metricas.json      sonar_metricas
+            guardar sonar-archivos.json      sonar_archivos
+            guardar sonar-issues.json        sonar_todo "issues/search?componentKeys=$SONAR_KEY&resolved=false" issues
+            guardar sonar-issues-nuevos.json sonar_todo "issues/search?componentKeys=$SONAR_KEY&resolved=false&inNewCodePeriod=true" issues
+            guardar sonar-hotspots.json      sonar_todo "hotspots/search?projectKey=$SONAR_KEY" hotspots
+          fi
+          if [ "${{ steps.codescene.outcome }}" = "success" ]; then
+            guardar codescene.json       cs "analyses/latest"
+            guardar codescene-files.json cs "analyses/latest/files?page=1&page_size=1000&order_by=code_health"
+            # Resumen calculado desde codescene-files.json, limitado a las carpetas de sonar.sources
+            # (así es comparable con Sonar aunque CodeScene analice todo el repo). La API no da
+            # el detalle por función (líneas, cc), change coupling ni knowledge islands.
+            cat > "$RUNNER_TEMP/cs-resumen.jq" <<'JQ'
+            # Entrada: codescene-files.json. $alcance: carpetas (arreglo; vacío = todo el repo).
+            def ponderado: (map(.loc * .s) | add) / (map(.loc) | add) | . * 100 | round / 100;
+            def peor: min_by(.s) | {archivo: .path, code_health: .s};
+            def banda: if .s >= 9 then "verde" elif .s >= 4 then "amarillo" else "rojo" end;
+            [.files[]
+             | {path: (.path | sub("^[^/]+/"; "")), loc: .lines_of_code, s: .code_health.current_score,
+                hot: .hotspot, smells: .code_health_rule_violations}
+             | (.path | split("/")[0]) as $c
+             | select(($alcance | length) == 0 or ($alcance | any(.[]; . == $c)))
+            ] as $todos
+            | [$todos[] | select(.s | type == "number")] as $f
+            | ($f | map(.loc) | add) as $loc
+            | {
+                alcance: (if ($alcance | length) == 0 then "todo el repo" else $alcance end),
+                archivos: ($todos | length),
+                archivos_con_puntaje: ($f | length),
+                lineas_con_puntaje: $loc,
+                code_health_promedio: ($f | ponderado),
+                hotspot_code_health: ([$f[] | select(.hot)] | if length > 0 then ponderado else null end),
+                hotspots: ([$f[] | select(.hot)] | length),
+                peor_archivo: ($f | peor),
+                porcentaje_lineas: ($f | group_by(banda) | map({key: (.[0] | banda), value: ((map(.loc) | add) * 1000 / $loc | round / 10)})
+                                    | from_entries | {verde: (.verde // 0), amarillo: (.amarillo // 0), rojo: (.rojo // 0)}),
+                archivos_por_banda: {
+                  diez: ([$f[] | select(.s == 10)] | length),
+                  nueve_a_diez: ([$f[] | select(.s >= 9 and .s < 10)] | length),
+                  cuatro_a_nueve: ([$f[] | select(.s >= 4 and .s < 9)] | length),
+                  menos_de_cuatro: ([$f[] | select(.s < 4)] | length)
+                },
+                archivos_con_smells: ([$f[] | select(.smells | length > 0)] | length),
+                hallazgos: ([$f[].smells[] | .count // 1] | add // 0),
+                smells_por_tipo: ([$f[] | .path as $p | .smells[] | {smell: .code_smell, archivo: $p, count: (.count // 1)}]
+                                  | group_by(.smell)
+                                  | map({smell: .[0].smell, archivos: (map(.archivo) | unique | length), ocurrencias: (map(.count) | add),
+                                         lista: (map(.archivo) | unique)})
+                                  | sort_by(.ocurrencias) | reverse)
+              }
+          JQ
+            ALC=$(sed -n 's/^sonar\.sources=//p' sonar-project.properties 2>/dev/null | tr -d ' ' \
+              | jq -R -c 'split(",") | map(select(. != ""))' || true)
+            [ -n "$ALC" ] || ALC='[]'
+            if [ -f "$OUT/$TAG-codescene-files.json" ]; then
+              guardar codescene-resumen.json jq --argjson alcance "$ALC" -f "$RUNNER_TEMP/cs-resumen.jq" "$OUT/$TAG-codescene-files.json"
+            fi
+            # Deuda técnica: necesita el id del análisis
+            CS_ANALISIS=$(jq -r '.id // empty' "$OUT/$TAG-codescene.json" 2>/dev/null || true)
+            if [ -n "$CS_ANALISIS" ]; then
+              guardar codescene-deuda.json cs "analyses/$CS_ANALISIS/technical-debt"
+            fi
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "commit=$GITHUB_SHA"
+            echo "sonar_version=$SONAR_VERSION"
+            echo "build=${{ steps.build.outcome }}"
+            echo "sonar=${{ steps.sonar.outcome }}"
+            echo "codescene=${{ steps.codescene.outcome }}"
+            echo "fecha=$(date -u +%FT%TZ)"
+          } > "$OUT/$TAG-resumen.txt"
+          ls -l "$OUT"
+
+      - name: Publicar en el Release del tag
+        if: always() && steps.prep.outputs.seguir == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" > /dev/null 2>&1 || \
+            gh release create "$TAG" --title "Calidad $TAG" --notes "Reportes de calidad para $TAG"
+          gh release upload "$TAG" "$OUT"/* --clobber
+
+      - name: Resultado
+        if: always() && steps.prep.outputs.seguir == 'true'
+        run: |
+          ok=true
+          [ "${{ steps.build.outcome }}" = "success" ] || { echo "::error::Falló el build/tests"; ok=false; }
+          [ -z "$SONAR_KEY" ] || [ "${{ steps.sonar.outcome }}" = "success" ] || { echo "::error::Quality gate de Sonar no aprobado (o el análisis falló)"; ok=false; }
+          [ -z "$CS_ID" ]     || [ "${{ steps.codescene.outcome }}" = "success" ] || { echo "::error::CodeScene no se completó"; ok=false; }
+          $ok
